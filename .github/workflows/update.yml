@@ -1,17 +1,21 @@
 name: 국채 금리 갱신
 on:
   schedule:
-    # 한국시간 기준. 판정은 '전 영업일'까지 쓰므로 출근 전에 전날 값이 모두 들어오도록 맞춤
-    - cron: '47 21 * * 0-5'   # 06:47 (월~토) - 전날 값 1차 반영
-    - cron: '47 23 * * 0-5'   # 08:47 (월~토) - 미국 재무부(전날 미국 저녁 게시)·ECOS(한국 금리·환율) 반영
-    - cron: '47 3 * * 1-5'    # 12:47 (월~금) - Bundesbank(독일) 등 늦게 올라온 값·정정치 보완
-    - cron: '47 1 * * 6,0'    # 10:47 (토·일) - 금요일 미국·독일 값 재확인 (월요일 보고용)
+    # 매시 17분 실행 (한국시간 기준 1시간마다, 주말 포함)
+    # - 한국(ECOS)·독일(Bundesbank)·미국(재무부) 발표 시각이 제각각이라, 올라오는 대로 1시간 안에 반영
+    # - GitHub 예약 실행은 지연되거나 가끔 건너뛰므로, 자주 돌려 공백을 메움
+    # - 값이 바뀐 경우에만 저장(커밋)하므로 기록이 불필요하게 쌓이지 않음
+    - cron: '17 * * * *'
   workflow_dispatch: {}      # Actions 화면에서 'Run workflow'로 바로 실행
 permissions:
   contents: write
+concurrency:
+  group: bond-update
+  cancel-in-progress: false
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,10 +25,27 @@ jobs:
         env:
           ECOS_KEY: ${{ secrets.ECOS_KEY }}
         run: python fetch_bonds.py
-      - name: 바뀐 값 저장
+      - name: 바뀐 값 저장 (갱신 시각 't'만 바뀐 경우는 저장하지 않음)
         run: |
           git config user.name  "bond-bot"
           git config user.email "bond-bot@users.noreply.github.com"
-          git add data/bond.json
-          git diff --cached --quiet || git commit -m "국채 금리 갱신 $(date -u +%Y-%m-%d)"
-          git push
+          changed=$(python - <<'PY'
+          import json, subprocess
+          new = json.load(open('data/bond.json'))
+          try:
+              old = json.loads(subprocess.run(['git', 'show', 'HEAD:data/bond.json'], capture_output=True, text=True, check=True).stdout)
+          except Exception:
+              old = {}
+          strip = lambda d: {k: v for k, v in d.items() if k != 't'}
+          print('yes' if strip(new) != strip(old) else 'no')
+          PY
+          )
+          if [ "$changed" = "yes" ]; then
+            git add data/bond.json
+            git commit -m "국채 금리 갱신 $(date -u +%Y-%m-%d)"
+            git pull --rebase
+            git push
+          else
+            echo "값 변동 없음 - 저장 생략"
+            git checkout -- data/bond.json
+          fi
