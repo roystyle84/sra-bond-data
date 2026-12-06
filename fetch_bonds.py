@@ -119,19 +119,6 @@ def treasury_all():
         raise RuntimeError('모든 경로 실패' if fails else '값 없음')
     return sorted([d, m[d]] for d in m)
 
-def market_us10y():
-    # Yahoo Finance ^TNX(미국 10년물 수익률, %) 일별 종가 — 공식값이 늦을 때만 임시로 사용
-    j = json.loads(get('https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?range=1mo&interval=1d'))
-    r = j['chart']['result'][0]
-    out = []
-    for t, v in zip(r.get('timestamp') or [], r['indicators']['quote'][0].get('close') or []):
-        if v is None or not (0.3 < v < 20):
-            continue
-        d = (dt.datetime.fromtimestamp(t, dt.timezone.utc) - dt.timedelta(hours=5)).date().isoformat()
-        out.append([d, round(v, 3)])
-    print('  시장 종가(Yahoo ^TNX) ->', out[-1] if out else '값 없음')
-    return out
-
 WARN = []   # 받기는 됐지만 확인이 필요한 사항 (bond.json 의 err 에 함께 기록)
 
 def us():
@@ -156,17 +143,6 @@ def us():
         notes.append(f'재무부 실패({e})')
     if not m:
         raise RuntimeError(' · '.join(notes) or '받은 값이 없음')
-    # 공식 출처(재무부·FRED)에 아직 없는 최근 날짜는 시장 종가로 임시 반영 → 공식값이 올라오면 다음 실행에서 자동으로 교체됨
-    try:
-        ny_today = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)).date().isoformat()   # 미국 동부 기준 오늘 (장중 값 제외)
-        last = max(m)
-        tmp = [r for r in market_us10y() if last < r[0] < ny_today]
-        for d, v in tmp:
-            m[d] = v
-        if tmp:
-            WARN.append('us: ' + ', '.join(d for d, _ in tmp) + ' 재무부·FRED 미게시 → 시장 종가(Yahoo ^TNX) 임시 반영, 공식값 게시 시 자동 교체')
-    except Exception as e:
-        print('  시장 종가(Yahoo) -> 실패', e)
     if notes:
         WARN.append('us: ' + ' · '.join(notes) + ' → 다른 출처 값으로 반영')
     return sorted([d, m[d]] for d in m)
@@ -190,4 +166,47 @@ def main():
             rows = f()
             if not rows:
                 raise RuntimeError('받은 값이 없음')
-            res[k]
+            res[k] = rows
+        except Exception as e:
+            err.append(f'{k}: {e}')
+    data = {'t': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ'), 'err': err + WARN}
+    # 독일은 전체 구간 보관 (받기 실패 시 직전 파일이 같은 시리즈일 때만 유지)
+    if 'de' in res and len(res['de']) > 1000:
+        data['de'] = sorted(res['de']); data['deSrc'] = 'WT1010'
+    elif old.get('deSrc') == 'WT1010':
+        data['de'] = old.get('de', []); data['deSrc'] = 'WT1010'
+    for k in ('kr', 'us', 'de', 'usd', 'eur'):
+        if k == 'de' and 'deSrc' in data:
+            continue
+        m = {d: v for d, v in old.get(k, [])}
+        m.update({d: v for d, v in res.get(k, [])})
+        data[k] = [[d, m[d]] for d in sorted(m)][-400:]      # 최근 400개 영업일만 보관
+    # 수동 입력값 (manual_bonds.json) — 공식 사이트에는 올라왔는데 자동 수집이 늦을 때 직접 넣는 값. 받아온 값보다 우선
+    MAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'manual_bonds.json')
+    if os.path.exists(MAN):
+        try:
+            man = json.load(open(MAN, encoding='utf-8'))
+            for k in ('kr', 'us', 'de', 'usd', 'eur'):
+                rows = [r for r in man.get(k, []) if isinstance(r, list) and len(r) == 2 and r[1] is not None]
+                if not rows:
+                    continue
+                m = {d: v for d, v in data.get(k, [])}
+                for d, v in rows:
+                    print('  수동 입력', k, d, v, '(자동 수집 값:', m.get(d), ')')
+                    m[d] = float(v)
+                data[k] = [[d, m[d]] for d in sorted(m)]
+        except Exception as e:
+            data['err'].append(f'manual_bonds.json 읽기 실패: {e}')
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, 'w', encoding='utf-8') as fp:
+        json.dump(data, fp, ensure_ascii=False, separators=(',', ':'))
+    for k in ('kr', 'us', 'de', 'usd', 'eur'):
+        last = data[k][-1] if data[k] else None
+        print(k, 'OK' if k in res else 'FAIL', last)
+    for e in err:
+        print('ERROR', e)
+    if len(err) == 5:
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
