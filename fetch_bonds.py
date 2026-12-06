@@ -8,7 +8,7 @@ KEY = os.environ.get('ECOS_KEY', '').strip()
 DAYS = 60
 today = dt.date.today()
 start = today - dt.timedelta(days=DAYS)
-UA = {'User-Agent': 'Mozilla/5.0 (sra-bond-fetch)'}
+UA = {'User-Agent': 'Mozilla/5.0 (sra-bond-fetch)', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache'}
 
 def get(url):
     req = urllib.request.Request(url, headers=UA)
@@ -58,11 +58,9 @@ def eur():
     try: return smbs('EUR')
     except Exception: return ecos('731Y001', '0000003')   # 예비: 한국은행 ECOS 원/유로 매매기준율
 
-def treasury_year(y):
-    # 미국 재무부 Daily Treasury Par Yield Curve Rates (10년 CMT) — FRED DGS10과 같은 값, 당일 저녁(미국시간) 게시
-    t = get('https://home.treasury.gov/resource-center/data-chart-center/interest-rates/'
-            f'daily-treasury-rates.csv/{y}/all?type=daily_treasury_yield_curve'
-            f'&field_tdr_date_value={y}&page&_format=csv')
+TR_BASE = 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/'
+
+def treasury_parse_csv(t):
     rows = list(csv.reader(io.StringIO(t)))
     if not rows:
         return []
@@ -83,6 +81,44 @@ def treasury_year(y):
             out.append([f'{m.group(3)}-{m.group(1)}-{m.group(2)}', v])
     return out
 
+def treasury_parse_xml(t):
+    out = []
+    for blk in re.findall(r'<m:properties>(.*?)</m:properties>', t, re.S):
+        d = re.search(r'<d:NEW_DATE[^>]*>(\d{4}-\d{2}-\d{2})', blk)
+        v = re.search(r'<d:BC_10YEAR[^>]*>(-?\d+(?:\.\d+)?)<', blk)
+        if d and v:
+            out.append([d.group(1), float(v.group(1))])
+    return out
+
+def treasury_all():
+    # 재무부 10년 CMT를 세 경로로 받아 합침 (연간 CSV는 사이트 캐시 때문에 최근 며칠이 늦게 바뀌는 경우가 있음)
+    ts = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M')
+    months = sorted({f'{today:%Y%m}', f'{(today.replace(day=1) - dt.timedelta(days=1)):%Y%m}'})
+    srcs = []
+    for ym in months:
+        srcs.append((f'월별 XML {ym}', lambda ym=ym: treasury_parse_xml(get(
+            f'{TR_BASE}pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}&_={ts}'))))
+        srcs.append((f'월별 CSV {ym}', lambda ym=ym: treasury_parse_csv(get(
+            f'{TR_BASE}daily-treasury-rates.csv/all/{ym}?type=daily_treasury_yield_curve'
+            f'&field_tdr_date_value_month={ym}&page&_format=csv&_={ts}'))))
+    for y in range(start.year, today.year + 1):
+        srcs.append((f'연간 CSV {y}', lambda y=y: treasury_parse_csv(get(
+            f'{TR_BASE}daily-treasury-rates.csv/{y}/all?type=daily_treasury_yield_curve'
+            f'&field_tdr_date_value={y}&page&_format=csv&_={ts}'))))
+    m, fails = {}, []
+    for name, fn in srcs:
+        try:
+            rows = sorted(fn())
+            print('  재무부', name, '->', rows[-1] if rows else '값 없음')
+            for d, v in rows:
+                m[d] = v
+        except Exception as e:
+            print('  재무부', name, '-> 실패', e)
+            fails.append(name)
+    if not m:
+        raise RuntimeError('모든 경로 실패' if fails else '값 없음')
+    return sorted([d, m[d]] for d in m)
+
 WARN = []   # 받기는 됐지만 확인이 필요한 사항 (bond.json 의 err 에 함께 기록)
 
 def us():
@@ -90,16 +126,15 @@ def us():
     # 같은 날짜는 재무부 값을 우선 (두 출처는 같은 10년 CMT 시리즈)
     m, notes = {}, []
     try:
-        for d, v in csv_rows(get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd={start:%Y-%m-%d}')):
+        fr = csv_rows(get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd={start:%Y-%m-%d}'))
+        print('  FRED DGS10 ->', fr[-1] if fr else '값 없음')
+        for d, v in fr:
             if d >= f'{start:%Y-%m-%d}':
                 m[d] = v
     except Exception as e:
         notes.append(f'FRED 실패({e})')
     try:
-        tr = []
-        for y in range(start.year, today.year + 1):
-            tr += treasury_year(y)
-        tr = [r for r in tr if r[0] >= f'{start:%Y-%m-%d}']
+        tr = [r for r in treasury_all() if r[0] >= f'{start:%Y-%m-%d}']
         if not tr:
             raise RuntimeError('값 없음')
         for d, v in tr:
@@ -134,7 +169,7 @@ def main():
             res[k] = rows
         except Exception as e:
             err.append(f'{k}: {e}')
-    data = {'t': dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%MZ'), 'err': err + WARN}
+    data = {'t': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ'), 'err': err + WARN}
     # 독일은 전체 구간 보관 (받기 실패 시 직전 파일이 같은 시리즈일 때만 유지)
     if 'de' in res and len(res['de']) > 1000:
         data['de'] = sorted(res['de']); data['deSrc'] = 'WT1010'
