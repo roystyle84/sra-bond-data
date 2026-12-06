@@ -83,18 +83,34 @@ def treasury_year(y):
             out.append([f'{m.group(3)}-{m.group(1)}-{m.group(2)}', v])
     return out
 
+WARN = []   # 받기는 됐지만 확인이 필요한 사항 (bond.json 의 err 에 함께 기록)
+
 def us():
+    # 재무부(당일 저녁 게시)와 FRED(1~2영업일 늦게 게시)를 둘 다 받아 합침 → 어느 한쪽이 막혀도 빠른 쪽 값이 반영됨
+    # 같은 날짜는 재무부 값을 우선 (두 출처는 같은 10년 CMT 시리즈)
+    m, notes = {}, []
     try:
-        out = []
+        for d, v in csv_rows(get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd={start:%Y-%m-%d}')):
+            if d >= f'{start:%Y-%m-%d}':
+                m[d] = v
+    except Exception as e:
+        notes.append(f'FRED 실패({e})')
+    try:
+        tr = []
         for y in range(start.year, today.year + 1):
-            out += treasury_year(y)
-        out = sorted(r for r in out if r[0] >= f'{start:%Y-%m-%d}')
-        if out:
-            return out
-        raise RuntimeError('재무부 값 없음')
-    except Exception:
-        # 예비: FRED DGS10 (같은 시리즈, 금요일 값이 다음 주 화요일(한국시간)에 게시)
-        return csv_rows(get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd={start:%Y-%m-%d}'))
+            tr += treasury_year(y)
+        tr = [r for r in tr if r[0] >= f'{start:%Y-%m-%d}']
+        if not tr:
+            raise RuntimeError('값 없음')
+        for d, v in tr:
+            m[d] = v
+    except Exception as e:
+        notes.append(f'재무부 실패({e})')
+    if not m:
+        raise RuntimeError(' · '.join(notes) or '받은 값이 없음')
+    if notes:
+        WARN.append('us: ' + ' · '.join(notes) + ' → 다른 출처 값으로 반영')
+    return sorted([d, m[d]] for d in m)
 
 def de():
     # 독일 연방은행: 10년 지표물(현재 발행된 10년 만기 연방채) 수익률 — Bloomberg 독일 10년물과 같은 기준
@@ -118,7 +134,7 @@ def main():
             res[k] = rows
         except Exception as e:
             err.append(f'{k}: {e}')
-    data = {'t': dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%MZ'), 'err': err}
+    data = {'t': dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%MZ'), 'err': err + WARN}
     # 독일은 전체 구간 보관 (받기 실패 시 직전 파일이 같은 시리즈일 때만 유지)
     if 'de' in res and len(res['de']) > 1000:
         data['de'] = sorted(res['de']); data['deSrc'] = 'WT1010'
